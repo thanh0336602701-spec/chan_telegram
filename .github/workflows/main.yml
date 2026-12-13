@@ -18,53 +18,7 @@ jobs:
           clang -target arm64-apple-ios13.0 -c /tmp/rt.c -o /tmp/rt.o
           sudo llvm-ar rcs "$RES_DIR/lib/darwin/libclang_rt.ios.a" /tmp/rt.o
           SRC_FILE=$(find . -maxdepth 3 -not -path '*/.*' -name "*.m*" | head -n 1)
-          if [ -z "$SRC_FILE" ]; then
-            cat << 'EOF' > BlockRedirect.m
-          #import <Foundation/Foundation.h>
-          #import <UIKit/UIKit.h>
-          #import <SafariServices/SafariServices.h>
-          #import <objc/runtime.h>
-
-          static BOOL isBlockedURL(NSURL *url) {
-              if (!url) return NO;
-              NSString *s = url.absoluteString.lowercaseString;
-              return ([s containsString:@"t.me"] || [s containsString:@"telegram.me"] || [s containsString:@"telegram.dog"] || [s hasPrefix:@"tg:"]);
-          }
-
-          static void swizzle(Class cls, SEL orig, SEL swiz) {
-              if (!cls) return;
-              Method m1 = class_getInstanceMethod(cls, orig);
-              Method m2 = class_getInstanceMethod(cls, swiz);
-              if (m1 && m2) method_exchangeImplementations(m1, m2);
-          }
-
-          @implementation UIApplication (BlockRedirect)
-          - (BOOL)br_openURL:(NSURL *)url {
-              if (isBlockedURL(url)) return NO;
-              return [self br_openURL:url];
-          }
-          - (void)br_openURL:(NSURL *)url options:(NSDictionary *)opt completionHandler:(void (^)(BOOL))comp {
-              if (isBlockedURL(url)) { if (comp) comp(NO); return; }
-              [self br_openURL:url options:opt completionHandler:comp];
-          }
-          @end
-
-          @implementation SFSafariViewController (BlockRedirect)
-          - (instancetype)br_initWithURL:(NSURL *)url configuration:(SFSafariViewControllerConfiguration *)cfg {
-              if (isBlockedURL(url)) url = [NSURL URLWithString:@"about:blank"];
-              return [self br_initWithURL:url configuration:cfg];
-          }
-          @end
-
-          __attribute__((constructor)) static void initBlockRedirect(void) {
-              swizzle([UIApplication class], @selector(openURL:), @selector(br_openURL:));
-              swizzle([UIApplication class], @selector(openURL:options:completionHandler:), @selector(br_openURL:options:completionHandler:));
-              swizzle([SFSafariViewController class], @selector(initWithURL:configuration:), @selector(br_initWithURL:configuration:));
-          }
-          EOF
-            SRC_FILE="BlockRedirect.m"
-          fi
-          clang -target arm64-apple-ios13.0 -isysroot "$SDK_PATH" -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -framework Foundation -framework UIKit -framework SafariServices -framework WebKit -lSystem -lobjc -Wl,-install_name,@executable_path/BlockRedirect.dylib -o BlockRedirect.dylib "$SRC_FILE"
+          clang -target arm64-apple-ios13.0 -isysroot "$SDK_PATH" -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -framework Foundation -framework UIKit -framework SafariServices -framework WebKit -lSystem -lobjc -Wl,-install_name,@executable_path/BlockRedirect.dylib -o BlockRedirect.dylib -x objective-c "$SRC_FILE"
       - uses: actions/upload-artifact@v4
         with:
           name: BlockRedirect-dylib
