@@ -1,0 +1,15 @@
+name: Build Dylib
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios13.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=13.0 -dynamiclib -fobjc-arc -fmodules -O2 -framework Foundation -framework UIKit -framework SafariServices -framework WebKit -Wl,-install_name,@executable_path/BlockRedirect.dylib -o BlockRedirect.dylib BlockRedirect.m && codesign -f -s - BlockRedirect.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlockRedirect-dylib
+          path: BlockRedirect.dylib
