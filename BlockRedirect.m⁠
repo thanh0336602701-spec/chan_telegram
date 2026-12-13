@@ -1,0 +1,656 @@
+//
+//  BlockRedirect.m
+//  Zero-dependency redirect blocker for injected iOS dylibs (non-jailbreak)
+//
+//  Chỉ dùng Apple Frameworks + <objc/runtime.h>.
+//  Không CydiaSubstrate / Theos / Logos  ->  chạy được trên máy KHÔNG jailbreak
+//  khi inject vào .ipa bằng ESign / Feather / GBox (chế độ inject vào
+//  chương trình chính - main executable load command).
+//
+//  Cơ chế: __attribute__((constructor)) + +load  ->  Method Swizzling
+//          (class_getInstanceMethod / class_addMethod / method_setImplementation /
+//           method_exchangeImplementations)
+//
+//  Build (xem .github/workflows/build.yml):
+//    xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios13.0 \
+//      -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=13.0 \
+//      -dynamiclib -fobjc-arc -fmodules -O2 \
+//      -framework Foundation -framework UIKit -framework SafariServices -framework WebKit \
+//      -Wl,-install_name,@executable_path/BlockRedirect.dylib \
+//      -o BlockRedirect.dylib BlockRedirect.m
+//
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <SafariServices/SafariServices.h>
+#import <WebKit/WebKit.h>
+#import <objc/runtime.h>
+#import <stdarg.h>
+
+/* ================================================================== */
+/*  1. CẤU HÌNH - sửa ở đây, không cần chạm vào phần bên dưới          */
+/* ================================================================== */
+
+// 1 = chặn TẤT CẢ link http/https đẩy ra Safari/app ngoài
+// 0 = chỉ chặn các domain/scheme liên quan Telegram
+#define BR_BLOCK_ALL_EXTERNAL_SAFARI 0
+
+// 1 = SFSafariViewController mở link bị chặn sẽ bị đổi sang about:blank
+// 0 = để nguyên (không khuyến nghị)
+#define BR_BLOCK_SFSAFARI_REDIRECT   1
+
+// 1 = hook thêm -[WKWebView loadRequest:] (mặc định tắt, bật nếu app nhúng webview)
+#define BR_HOOK_WKWEBVIEW            0
+
+// 1 = in log ra Console (Xcode / idevicesyslog). 0 = im lặng
+#define BR_LOG_ENABLED               1
+
+/* ================================================================== */
+/*  2. LOG                                                            */
+/* ================================================================== */
+
+static void BRLog(NSString *format, ...) {
+#if BR_LOG_ENABLED
+    if (format.length == 0) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[BlockRedirect] %@", message);
+#else
+    (void)format;
+#endif
+}
+
+/* ================================================================== */
+/*  3. BỘ LỌC URL                                                     */
+/* ================================================================== */
+
+static NSArray<NSString *> *BRBlockedDomains(void) {
+    static NSArray<NSString *> *domains = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        domains = @[
+            @"t.me",
+            @"telegram.me",
+            @"telegram.dog",
+            @"telegram.org",
+            @"telegra.ph",
+            @"telesco.pe",
+            @"tgme.org"
+        ];
+    });
+    return domains;
+}
+
+// Các chuỗi xuất hiện bên trong URL (kể cả URL bọc redirect hay query string)
+static NSArray<NSString *> *BRBlockedInlineTokens(void) {
+    static NSArray<NSString *> *tokens = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        tokens = @[
+            @"tg://",
+            @"telegram://",
+            @"t.me/",
+            @"telegram.me/",
+            @"telegram.dog/",
+            @"telegra.ph/"
+        ];
+    });
+    return tokens;
+}
+
+// So khớp host: bằng đúng domain hoặc subdomain của nó
+static BOOL BRHostMatches(NSString *host) {
+    if (host.length == 0) {
+        return NO;
+    }
+    NSString *h = [host lowercaseString];
+
+    // bỏ dấu chấm cuối kiểu "t.me." và cổng ":443" nếu có
+    NSRange colon = [h rangeOfString:@":"];
+    if (colon.location != NSNotFound) {
+        h = [h substringToIndex:colon.location];
+    }
+    while ([h hasSuffix:@"."] && h.length > 1) {
+        h = [h substringToIndex:h.length - 1];
+    }
+
+    for (NSString *domain in BRBlockedDomains()) {
+        if ([h isEqualToString:domain]) {
+            return YES;
+        }
+        NSString *suffix = [@"." stringByAppendingString:domain];
+        if ([h hasSuffix:suffix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Tìm token bên trong chuỗi, nhưng ký tự ngay trước token phải KHÔNG phải
+// chữ/số/dấu chấm  ->  tránh false positive kiểu "sport.me/..." khớp "t.me/"
+static BOOL BRContainsInlineToken(NSString *haystack, NSString *token) {
+    if (haystack.length == 0 || token.length == 0) {
+        return NO;
+    }
+    NSRange searchRange = NSMakeRange(0, haystack.length);
+    while (searchRange.length > 0) {
+        NSRange found = [haystack rangeOfString:token
+                                        options:NSCaseInsensitiveSearch
+                                          range:searchRange];
+        if (found.location == NSNotFound) {
+            return NO;
+        }
+        BOOL boundaryOk = YES;
+        if (found.location > 0) {
+            unichar prev = [haystack characterAtIndex:(found.location - 1)];
+            BOOL isWordChar = (prev >= 'a' && prev <= 'z')
+                           || (prev >= 'A' && prev <= 'Z')
+                           || (prev >= '0' && prev <= '9')
+                           || prev == '.'
+                           || prev == '-'
+                           || prev == '_';
+            boundaryOk = !isWordChar;
+        }
+        if (boundaryOk) {
+            return YES;
+        }
+        NSUInteger next = found.location + found.length;
+        if (next >= haystack.length) {
+            return NO;
+        }
+        searchRange = NSMakeRange(next, haystack.length - next);
+    }
+    return NO;
+}
+
+// Hàm quyết định trung tâm: YES = chặn
+static BOOL BRShouldBlockURL(NSURL *url) {
+    if (url == nil || ![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+
+    NSString *absolute = url.absoluteString;
+    if (absolute.length == 0) {
+        return NO;
+    }
+
+    NSString *scheme = url.scheme ? [url.scheme lowercaseString] : @"";
+    NSString *host   = url.host ? [url.host lowercaseString] : @"";
+
+    if (host.length == 0) {
+        NSString *parsedHost = [NSURLComponents componentsWithString:absolute].host;
+        if (parsedHost.length > 0) {
+            host = [parsedHost lowercaseString];
+        }
+    }
+
+    // (a) scheme telegram
+    if ([scheme isEqualToString:@"tg"] || [scheme isEqualToString:@"telegram"]) {
+        return YES;
+    }
+
+    // (b) chuỗi đã percent-decode - bắt được link bọc ?u=https%3A%2F%2Ft.me%2Fabc
+    NSString *decoded = [absolute stringByRemovingPercentEncoding];
+    if (decoded.length == 0) {
+        decoded = absolute;
+    }
+    for (NSString *token in BRBlockedInlineTokens()) {
+        if (BRContainsInlineToken(decoded, token)) {
+            return YES;
+        }
+    }
+
+    // (c) host khớp domain Telegram
+    if (BRHostMatches(host)) {
+        return YES;
+    }
+
+    // (d) công tắc tổng: chặn mọi link đẩy ra ngoài
+    if ([scheme hasPrefix:@"http"]) {
+#if BR_BLOCK_ALL_EXTERNAL_SAFARI
+        return YES;
+#else
+        return NO;
+#endif
+    }
+
+    return NO;
+}
+
+// URL an toàn để thay thế khi buộc phải mở một cái gì đó
+static NSURL *BRSafePlaceholderURL(void) {
+    return [NSURL URLWithString:@"about:blank"];
+}
+
+/* ================================================================== */
+/*  4. CÔNG CỤ HOOK                                                    */
+/* ================================================================== */
+
+// Gắn IMP mới cho instance method. An toàn cả khi method là kế thừa
+// (class_addMethod thành công -> chỉ thêm override trên class con,
+//  superclass không bị đụng tới).
+static BOOL BRHookInstanceMethod(Class cls, SEL selector, IMP newIMP, IMP *outOriginal) {
+    if (cls == Nil || selector == NULL || newIMP == NULL) {
+        return NO;
+    }
+    Method method = class_getInstanceMethod(cls, selector);
+    if (method == NULL) {
+        return NO;
+    }
+    const char *types = method_getTypeEncoding(method);
+    if (types == NULL) {
+        return NO;
+    }
+
+    if (class_addMethod(cls, selector, newIMP, types)) {
+        // method vốn là của superclass -> lấy IMP gốc (ở superclass) để gọi lại
+        if (outOriginal != NULL) {
+            *outOriginal = method_getImplementation(method);
+        }
+        return YES;
+    }
+
+    IMP previous = method_setImplementation(method, newIMP);
+    if (outOriginal != NULL) {
+        *outOriginal = previous;
+    }
+    return YES;
+}
+
+// Tráo 2 method đã được khai báo trong category (dùng cho init methods)
+static BOOL BRSwizzlePair(Class cls, SEL originalSelector, SEL replacementSelector) {
+    if (cls == Nil) {
+        return NO;
+    }
+    Method original = class_getInstanceMethod(cls, originalSelector);
+    Method replacement = class_getInstanceMethod(cls, replacementSelector);
+    if (original == NULL || replacement == NULL) {
+        return NO;
+    }
+    method_exchangeImplementations(original, replacement);
+    return YES;
+}
+
+/* ================================================================== */
+/*  5. HOOK UIApplication                                             */
+/* ================================================================== */
+
+static IMP gBR_Orig_openURL = NULL;
+static IMP gBR_Orig_openURLOptionsCompletion = NULL;
+static IMP gBR_Orig_canOpenURL = NULL;
+static IMP gBR_Orig_privateOpenURL = NULL;
+
+// - (BOOL)openURL:(NSURL *)url
+static BOOL BR_UIApplication_openURL(id self, SEL _cmd, NSURL *url) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIApplication openURL:] -> %@", url.absoluteString);
+        return NO;
+    }
+    if (gBR_Orig_openURL != NULL) {
+        BOOL (*originalIMP)(id, SEL, NSURL *) = (BOOL (*)(id, SEL, NSURL *))gBR_Orig_openURL;
+        return originalIMP(self, _cmd, url);
+    }
+    return NO;
+}
+
+// - (void)openURL:options:completionHandler:
+static void BR_UIApplication_openURLOptionsCompletion(id self, SEL _cmd, NSURL *url,
+                                                      NSDictionary *options,
+                                                      void (^completion)(BOOL)) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIApplication openURL:options:completionHandler:] -> %@",
+              url.absoluteString);
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    if (gBR_Orig_openURLOptionsCompletion != NULL) {
+        void (*originalIMP)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL)) =
+            (void (*)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL)))gBR_Orig_openURLOptionsCompletion;
+        originalIMP(self, _cmd, url, options, completion);
+        return;
+    }
+    if (completion != nil) {
+        completion(NO);
+    }
+}
+
+// - (BOOL)canOpenURL:
+static BOOL BR_UIApplication_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIApplication canOpenURL:] -> %@", url.absoluteString);
+        return NO;
+    }
+    if (gBR_Orig_canOpenURL != NULL) {
+        BOOL (*originalIMP)(id, SEL, NSURL *) = (BOOL (*)(id, SEL, NSURL *))gBR_Orig_canOpenURL;
+        return originalIMP(self, _cmd, url);
+    }
+    return NO;
+}
+
+// - (void)_openURL:options:completionHandler:   (private, nhiều tweak dùng)
+static void BR_UIApplication_privateOpenURL(id self, SEL _cmd, NSURL *url,
+                                            NSDictionary *options,
+                                            void (^completion)(BOOL)) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIApplication _openURL:options:completionHandler:] -> %@",
+              url.absoluteString);
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    if (gBR_Orig_privateOpenURL != NULL) {
+        void (*originalIMP)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL)) =
+            (void (*)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL)))gBR_Orig_privateOpenURL;
+        originalIMP(self, _cmd, url, options, completion);
+        return;
+    }
+    if (completion != nil) {
+        completion(NO);
+    }
+}
+
+/* ================================================================== */
+/*  6. HOOK UIScene (iOS 13+) - đường mở link mới                     */
+/* ================================================================== */
+
+static IMP gBR_Orig_sceneOpenURL = NULL;
+static IMP gBR_Orig_scenePrivateOpenURL = NULL;
+
+static void BR_UIScene_openURL(id self, SEL _cmd, NSURL *url,
+                               id options, void (^completion)(BOOL)) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIScene openURL:options:completionHandler:] -> %@", url.absoluteString);
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    if (gBR_Orig_sceneOpenURL != NULL) {
+        void (*originalIMP)(id, SEL, NSURL *, id, void (^)(BOOL)) =
+            (void (*)(id, SEL, NSURL *, id, void (^)(BOOL)))gBR_Orig_sceneOpenURL;
+        originalIMP(self, _cmd, url, options, completion);
+        return;
+    }
+    if (completion != nil) {
+        completion(NO);
+    }
+}
+
+static void BR_UIScene_privateOpenURL(id self, SEL _cmd, NSURL *url,
+                                      id options, void (^completion)(BOOL)) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[UIScene _openURL:options:completionHandler:] -> %@", url.absoluteString);
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    if (gBR_Orig_scenePrivateOpenURL != NULL) {
+        void (*originalIMP)(id, SEL, NSURL *, id, void (^)(BOOL)) =
+            (void (*)(id, SEL, NSURL *, id, void (^)(BOOL)))gBR_Orig_scenePrivateOpenURL;
+        originalIMP(self, _cmd, url, options, completion);
+        return;
+    }
+    if (completion != nil) {
+        completion(NO);
+    }
+}
+
+/* ================================================================== */
+/*  7. HOOK LSApplicationWorkspace (private API modder hay dùng)      */
+/* ================================================================== */
+
+static IMP gBR_Orig_lsOpenURLWithOptions = NULL;
+static IMP gBR_Orig_lsOpenSensitiveURLWithOptions = NULL;
+static IMP gBR_Orig_lsOpenSensitiveURLWithOptionsError = NULL;
+
+// - (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options
+static BOOL BR_LS_openURLWithOptions(id self, SEL _cmd, NSURL *url, id options) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[LSApplicationWorkspace openURL:withOptions:] -> %@", url.absoluteString);
+        return NO;
+    }
+    if (gBR_Orig_lsOpenURLWithOptions != NULL) {
+        BOOL (*originalIMP)(id, SEL, NSURL *, id) =
+            (BOOL (*)(id, SEL, NSURL *, id))gBR_Orig_lsOpenURLWithOptions;
+        return originalIMP(self, _cmd, url, options);
+    }
+    return NO;
+}
+
+// - (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options
+static BOOL BR_LS_openSensitiveURLWithOptions(id self, SEL _cmd, NSURL *url, id options) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[LSApplicationWorkspace openSensitiveURL:withOptions:] -> %@",
+              url.absoluteString);
+        return NO;
+    }
+    if (gBR_Orig_lsOpenSensitiveURLWithOptions != NULL) {
+        BOOL (*originalIMP)(id, SEL, NSURL *, id) =
+            (BOOL (*)(id, SEL, NSURL *, id))gBR_Orig_lsOpenSensitiveURLWithOptions;
+        return originalIMP(self, _cmd, url, options);
+    }
+    return NO;
+}
+
+// - (BOOL)openSensitiveURL:withOptions:error:
+static BOOL BR_LS_openSensitiveURLWithOptionsError(id self, SEL _cmd, NSURL *url,
+                                                   id options, NSError **error) {
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[LSApplicationWorkspace openSensitiveURL:withOptions:error:] -> %@",
+              url.absoluteString);
+        if (error != NULL) {
+            *error = [NSError errorWithDomain:@"BlockRedirect"
+                                         code:-1
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                                    @"URL blocked by BlockRedirect.dylib"}];
+        }
+        return NO;
+    }
+    if (gBR_Orig_lsOpenSensitiveURLWithOptionsError != NULL) {
+        BOOL (*originalIMP)(id, SEL, NSURL *, id, NSError **) =
+            (BOOL (*)(id, SEL, NSURL *, id, NSError **))gBR_Orig_lsOpenSensitiveURLWithOptionsError;
+        return originalIMP(self, _cmd, url, options, error);
+    }
+    return NO;
+}
+
+/* ================================================================== */
+/*  8. HOOK SFSafariViewController (trình duyệt nhúng)                */
+/* ================================================================== */
+
+@interface SFSafariViewController (BRRedirectBlock)
+- (instancetype)br_initWithURL:(NSURL *)URL
+                 configuration:(SFSafariViewControllerConfiguration *)configuration
+    __attribute__((objc_method_family(init)));
+- (instancetype)br_initWithURL:(NSURL *)URL
+    __attribute__((objc_method_family(init)));
+@end
+
+@implementation SFSafariViewController (BRRedirectBlock)
+
+- (instancetype)br_initWithURL:(NSURL *)URL
+                 configuration:(SFSafariViewControllerConfiguration *)configuration {
+    if (BR_BLOCK_SFSAFARI_REDIRECT && BRShouldBlockURL(URL)) {
+        BRLog(@"BLOCKED -[SFSafariViewController initWithURL:configuration:] -> %@",
+              URL.absoluteString);
+        return [self br_initWithURL:BRSafePlaceholderURL() configuration:configuration];
+    }
+    return [self br_initWithURL:URL configuration:configuration];
+}
+
+- (instancetype)br_initWithURL:(NSURL *)URL {
+    if (BR_BLOCK_SFSAFARI_REDIRECT && BRShouldBlockURL(URL)) {
+        BRLog(@"BLOCKED -[SFSafariViewController initWithURL:] -> %@", URL.absoluteString);
+        return [self br_initWithURL:BRSafePlaceholderURL()];
+    }
+    return [self br_initWithURL:URL];
+}
+
+@end
+
+/* ================================================================== */
+/*  9. HOOK WKWebView.loadRequest: (tuỳ chọn)                         */
+/* ================================================================== */
+
+#if BR_HOOK_WKWEBVIEW
+
+static IMP gBR_Orig_wkLoadRequest = NULL;
+
+static void BR_WKWebView_loadRequest(id self, SEL _cmd, NSURLRequest *request) {
+    NSURL *url = request.URL;
+    if (BRShouldBlockURL(url)) {
+        BRLog(@"BLOCKED -[WKWebView loadRequest:] -> %@", url.absoluteString);
+        return;
+    }
+    if (gBR_Orig_wkLoadRequest != NULL) {
+        void (*originalIMP)(id, SEL, NSURLRequest *) =
+            (void (*)(id, SEL, NSURLRequest *))gBR_Orig_wkLoadRequest;
+        originalIMP(self, _cmd, request);
+        return;
+    }
+}
+
+#endif
+
+/* ================================================================== */
+/*  10. CÀI ĐẶT HOOK                                                  */
+/* ================================================================== */
+
+static void BRInstallHooks(void) {
+    @autoreleasepool {
+        /* ---- UIApplication ---- */
+        Class appClass = [UIApplication class];
+        if (appClass != Nil) {
+            BRHookInstanceMethod(appClass,
+                                 @selector(openURL:),
+                                 (IMP)BR_UIApplication_openURL,
+                                 &gBR_Orig_openURL);
+
+            BRHookInstanceMethod(appClass,
+                                 @selector(openURL:options:completionHandler:),
+                                 (IMP)BR_UIApplication_openURLOptionsCompletion,
+                                 &gBR_Orig_openURLOptionsCompletion);
+
+            BRHookInstanceMethod(appClass,
+                                 @selector(canOpenURL:),
+                                 (IMP)BR_UIApplication_canOpenURL,
+                                 &gBR_Orig_canOpenURL);
+
+            BRHookInstanceMethod(appClass,
+                                 NSSelectorFromString(@"_openURL:options:completionHandler:"),
+                                 (IMP)BR_UIApplication_privateOpenURL,
+                                 &gBR_Orig_privateOpenURL);
+        }
+
+        /* ---- UIScene (iOS 13+) ---- */
+        Class sceneClass = NSClassFromString(@"UIScene");
+        if (sceneClass != Nil) {
+            BRHookInstanceMethod(sceneClass,
+                                 NSSelectorFromString(@"openURL:options:completionHandler:"),
+                                 (IMP)BR_UIScene_openURL,
+                                 &gBR_Orig_sceneOpenURL);
+
+            BRHookInstanceMethod(sceneClass,
+                                 NSSelectorFromString(@"_openURL:options:completionHandler:"),
+                                 (IMP)BR_UIScene_privateOpenURL,
+                                 &gBR_Orig_scenePrivateOpenURL);
+        }
+
+        /* ---- LSApplicationWorkspace (private) ---- */
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        if (workspaceClass != Nil) {
+            id workspace = nil;
+            SEL defaultWorkspaceSelector = NSSelectorFromString(@"defaultWorkspace");
+            if ([workspaceClass respondsToSelector:defaultWorkspaceSelector]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                workspace = [workspaceClass performSelector:defaultWorkspaceSelector];
+#pragma clang diagnostic pop
+            }
+
+            Class targetClass = (workspace != nil) ? object_getClass(workspace) : workspaceClass;
+            if (targetClass == Nil) {
+                targetClass = workspaceClass;
+            }
+
+            BRHookInstanceMethod(targetClass,
+                                 NSSelectorFromString(@"openURL:withOptions:"),
+                                 (IMP)BR_LS_openURLWithOptions,
+                                 &gBR_Orig_lsOpenURLWithOptions);
+
+            BRHookInstanceMethod(targetClass,
+                                 NSSelectorFromString(@"openSensitiveURL:withOptions:"),
+                                 (IMP)BR_LS_openSensitiveURLWithOptions,
+                                 &gBR_Orig_lsOpenSensitiveURLWithOptions);
+
+            BRHookInstanceMethod(targetClass,
+                                 NSSelectorFromString(@"openSensitiveURL:withOptions:error:"),
+                                 (IMP)BR_LS_openSensitiveURLWithOptionsError,
+                                 &gBR_Orig_lsOpenSensitiveURLWithOptionsError);
+        }
+
+        /* ---- SFSafariViewController ---- */
+        Class safariClass = [SFSafariViewController class];
+        if (safariClass != Nil) {
+            BRSwizzlePair(safariClass,
+                          @selector(initWithURL:),
+                          @selector(br_initWithURL:));
+
+            BRSwizzlePair(safariClass,
+                          @selector(initWithURL:configuration:),
+                          @selector(br_initWithURL:configuration:));
+        }
+
+        /* ---- WKWebView (tuỳ chọn) ---- */
+#if BR_HOOK_WKWEBVIEW
+        Class webViewClass = [WKWebView class];
+        if (webViewClass != Nil) {
+            BRHookInstanceMethod(webViewClass,
+                                 @selector(loadRequest:),
+                                 (IMP)BR_WKWebView_loadRequest,
+                                 &gBR_Orig_wkLoadRequest);
+        }
+#endif
+
+        BRLog(@"hooks installed (blockAllExternal=%d, sfSafari=%d)",
+              (int)BR_BLOCK_ALL_EXTERNAL_SAFARI,
+              (int)BR_BLOCK_SFSAFARI_REDIRECT);
+    }
+}
+
+static void BREnsureHooksInstalled(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        BRInstallHooks();
+    });
+}
+
+/* ================================================================== */
+/*  11. ĐIỂM KÍCH HOẠT                                                */
+/* ================================================================== */
+
+// +load chạy TRƯỚC tất cả constructor của mọi dylib trong app
+// -> hook có mặt trước khi dylib độc (kiểu Ogiosx11.dylib) kịp gọi openURL.
+@interface BRRedirectBootstrap : NSObject
+@end
+
+@implementation BRRedirectBootstrap
+
++ (void)load {
+    BREnsureHooksInstalled();
+}
+
+@end
+
+__attribute__((constructor))
+static void BRRedirectConstructor(void) {
+    BREnsureHooksInstalled();
+}
