@@ -4,11 +4,17 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Compile
-        run: xcrun -sdk iphoneos clang -arch arm64 -target arm64-apple-ios13.0 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=13.0 -dynamiclib -fobjc-arc -fmodules -O2 -framework Foundation -framework UIKit -framework SafariServices -framework WebKit -Wl,-install_name,@executable_path/BlockRedirect.dylib -o BlockRedirect.dylib BlockRedirect.m && codesign -f -s - BlockRedirect.dylib
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld xz-utils
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          SDK_ARCHIVE=$(ls /tmp/sdks/iPhoneOS*.sdk.tar.xz | sort -V | tail -n 1)
+          tar -xf "$SDK_ARCHIVE" -C /tmp/sdks
+          SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | head -n 1)
+          clang -target arm64-apple-ios13.0 -isysroot "$SDK_PATH" -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -framework Foundation -framework UIKit -framework SafariServices -framework WebKit -lobjc -Wl,-install_name,@executable_path/BlockRedirect.dylib -o BlockRedirect.dylib BlockRedirect.m
       - uses: actions/upload-artifact@v4
         with:
           name: BlockRedirect-dylib
